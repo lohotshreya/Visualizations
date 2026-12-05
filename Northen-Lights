@@ -1,0 +1,412 @@
+import os
+import sys
+import math
+import time
+import argparse
+
+import numpy as np
+
+TAU = 2.0 * math.pi
+
+
+def smoothstep(a, b, x):
+    t = np.clip((x - a) / (b - a), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+# ----------------------------------------------------------------------------
+# palette
+# ----------------------------------------------------------------------------
+GREEN = np.array([0.10, 1.00, 0.50], np.float32)
+VIOLET = np.array([0.55, 0.20, 1.00], np.float32)
+CRIMSON = np.array([1.00, 0.12, 0.30], np.float32)
+WHITE = np.array([1.00, 1.00, 1.00], np.float32)
+PINK = np.array([1.00, 0.40, 0.80], np.float32)
+BLUE = np.array([0.30, 0.50, 1.00], np.float32)
+SNOW = np.array([0.55, 0.72, 0.98], np.float32)
+SKY_TOP = np.array([0.010, 0.022, 0.080], np.float32)
+SKY_BOT = np.array([0.030, 0.090, 0.170], np.float32)
+ICE_DARK = np.array([0.010, 0.040, 0.085], np.float32)
+
+# (base height above horizon, rise, phase, speed, strength)
+CURTAINS = [
+    (0.30, 0.26, 0.00, 0.35, 1.00),
+    (0.52, 0.22, 0.37, -0.28, 0.80),
+    (0.74, 0.16, 0.71, 0.22, 0.60),
+]
+
+RAMP_SKY = " .':;i!1|lI0#"
+RAMP_LAKE = " .,-~=+*#%"
+TREE_CHARS = "AWVT^i"
+EXTRA_CHARS = "+*."
+
+
+class Glyphs:
+    """Pre-rendered glyph atlas: masks[g] is a (ch, cw) float array in 0..1."""
+
+    def __init__(self, pygame, size):
+        self.pg = pygame
+        names = "dejavusansmono,menlo,consolas,couriernew,liberationmono,monospace"
+        self.font = pygame.font.SysFont(names, size)
+        self.cw = self.font.size("M")[0]
+        self.ch = self.font.get_linesize()
+        chars = sorted(set(RAMP_SKY + RAMP_LAKE + TREE_CHARS + EXTRA_CHARS + " "))
+        self.index = {c: i for i, c in enumerate(chars)}
+        masks = np.zeros((len(chars), self.ch, self.cw), np.float32)
+        for c, i in self.index.items():
+            if c == " ":
+                continue
+            surf = self.font.render(c, True, (255, 255, 255))
+            a = pygame.surfarray.array_alpha(surf).T.astype(np.float32) / 255.0
+            h = min(a.shape[0], self.ch)
+            w = min(a.shape[1], self.cw)
+            masks[i, :h, :w] = a[:h, :w]
+        self.masks = masks
+
+    def ids(self, s):
+        return np.array([self.index[c] for c in s], np.int32)
+
+
+class Aurora:
+    def __init__(self, pygame, cols, rows, font_size):
+        self.pg = pygame
+        self.C, self.R = cols, rows
+        self.H0 = int(rows * 0.60)  # horizon row
+        self.G = Glyphs(pygame, font_size)
+        self.W, self.H = cols * self.G.cw, rows * self.G.ch
+
+        g = self.G
+        self.SKY_IDX = g.ids(RAMP_SKY)
+        self.LAKE_IDX = g.ids(RAMP_LAKE)
+        self.TREE_IDX = g.ids(TREE_CHARS)
+        self.I_PLUS, self.I_STAR, self.I_DOT = g.index["+"], g.index["*"], g.index["."]
+        self.I_SPACE = g.index[" "]
+
+        rng = np.random.default_rng(11)
+        self.rnd = rng.random((rows, cols)).astype(np.float32)
+        self.rnd2 = rng.random((rows, cols)).astype(np.float32)
+        self.ph = (rng.random((rows, cols)) * TAU).astype(np.float32)
+
+        # stars
+        n = int(cols * rows * 0.045)
+        self.sx = rng.integers(0, cols, n)
+        self.sy = rng.integers(0, max(1, self.H0 - 5), n)
+        self.sph = rng.random(n) * TAU
+        self.srate = 0.6 + rng.random(n) * 2.2
+
+        # tree line
+        th = np.ones(cols, int)
+        for _ in range(int(cols * 0.55)):
+            c0 = int(rng.integers(0, cols))
+            h = int(rng.integers(2, 6))
+            hw = 1 + h // 2
+            for o in range(-hw - 1, hw + 2):
+                c = c0 + o
+                if 0 <= c < cols:
+                    th[c] = max(th[c], int(round(h * (1 - abs(o) / (hw + 1.0)))))
+        # leave gaps so the treeline breaks up like the video
+        gaps = rng.random(cols) < 0.08
+        th[gaps] = 1
+        self.th = th
+        self.MT = int(th.max())
+        self.tree_pick = rng.integers(0, len(TREE_CHARS), (self.MT, cols))
+
+        # state
+        self.gain = 1.0
+        self.kp = 8
+        self.walk = 0.0
+        self.shooters = []
+        self.next_shoot = 4.0
+        self.rng = rng
+        self.stars_visible = 0
+        self.letters = 0
+
+    # ------------------------------------------------------------------
+    def aurora_light(self, t):
+        C, Rs = self.C, self.H0
+        u = (np.arange(C) + 0.5) / C
+        h = (1.0 - (np.arange(Rs) + 0.5) / Rs)[:, None]
+        kp = self.kp / 9.0
+
+        def pulse(j, rate, width):
+            ctr = 0.5 + 0.45 * np.sin(rate * t + j * 2.3)
+            env = (0.5 + 0.5 * np.sin(rate * 1.7 * t + j * 1.1)) ** 2
+            d = (u - ctr + 0.5) % 1.0 - 0.5
+            return np.exp(-(d / width) ** 2) * env
+
+        S = [pulse(0, 0.37, 0.14) * 0.9, pulse(1, 0.29, 0.12), pulse(2, 0.21, 0.25), pulse(3, 0.17, 0.16)]
+        S = [s * (0.3 + 0.9 * kp) for s in S]
+
+        acc = np.zeros((Rs, C, 3), np.float32)
+        for base, rise, ph, spd, st in CURTAINS:
+            hem = (base
+                   + 0.045 * np.sin(TAU * (1.1 * u + ph) + spd * t)
+                   + 0.030 * np.tanh(3.0 * np.sin(TAU * (2.3 * u + 1.7 * ph) - 1.2 * spd * t))
+                   + 0.012 * np.sin(TAU * 5.3 * u + 1.3 * t))
+            fine = 0.5 + 0.5 * np.sin(TAU * (29 * u + 0.8 * np.sin(TAU * (1.7 * u + ph) + 0.5 * t))
+                                      + 0.9 * t * np.sign(spd))
+            fine2 = 0.5 + 0.5 * np.sin(TAU * (83 * u + 5 * ph) - 1.3 * t)
+            ray = (0.3 + 0.7 * fine ** 2) * (0.65 + 0.35 * fine2)
+            tall = rise * (0.55 + 0.9 * ray) * (1 + 0.9 * S[3] + 0.5 * S[0]) * (0.7 + 0.5 * kp)
+
+            dh = h - hem[None, :]
+            up = np.maximum(dh, 0.0)
+            body = np.exp(-up / tall[None, :]) * (dh > 0) * ray[None, :]
+            below = np.exp(np.minimum(dh, 0.0) / 0.035) * (dh <= 0) * 0.18
+            edge = np.exp(-(dh / 0.013) ** 2)
+
+            z = up / rise
+            fv = smoothstep(0.5, 1.3, z) * np.clip(0.55 + S[2] * 1.2, 0, 1)[None, :]
+            fc = smoothstep(1.0, 2.2, z) * np.clip(S[3] * 1.4, 0, 1)[None, :]
+            fv = fv * (1 - fc)
+
+            w = np.clip(S[0], 0, 1) * 0.8
+            p = np.clip(1.2 * S[1], 0, 1) * 0.6
+            b = np.clip(S[2] * 0.7, 0, 1) * 0.5
+            tot = np.maximum(w + p + b, 1.0)
+            hem_rgb = (GREEN[None, :] * (1 - (w + p + b) / tot)[:, None]
+                       + WHITE[None, :] * (w / tot)[:, None]
+                       + PINK[None, :] * (p / tot)[:, None]
+                       + BLUE[None, :] * (b / tot)[:, None])
+
+            green = body * (1 - fc - fv)
+            acc += st * (green[..., None] * GREEN * 1.3
+                         + (body * fv)[..., None] * VIOLET * 1.4
+                         + (body * fc)[..., None] * CRIMSON * 2.0
+                         + (edge * 1.6 + below)[..., None] * hem_rgb[None, :, :])
+        return (1.0 - np.exp(-acc * 0.75 * self.gain)).astype(np.float32)
+
+    # ------------------------------------------------------------------
+    def scene(self, t):
+        C, R, H0 = self.C, self.R, self.H0
+        bg = np.zeros((R, C, 3), np.float32)
+        fg = np.zeros((R, C, 3), np.float32)
+        idx = np.full((R, C), self.I_SPACE, np.int32)
+
+        light = self.aurora_light(t)
+        lum = light.max(-1)
+
+        # ---- sky
+        g = ((np.arange(H0) + 0.5) / H0)[:, None, None]
+        bg[:H0] = SKY_TOP * (1 - g) + SKY_BOT * g + 0.55 * light
+        haze = smoothstep(H0 - 6, H0, np.arange(H0) + 0.5)[:, None, None]
+        bg[:H0] += haze * np.array([0.03, 0.08, 0.09], np.float32)
+        fg[:H0] = np.clip(light * 0.85 + 0.05, 0, 1) * (lum[..., None] > 0.12)
+
+        jit = 0.6 * self.rnd + 0.4 * (0.5 + 0.5 * np.sin(self.ph + 2.5 * t))
+        ns = len(RAMP_SKY)
+        lvl = np.clip(np.rint(lum * (ns - 1) * 0.9 + (jit[:H0] - 0.5) * 1.2), 0, ns - 1).astype(int)
+        lvl[lum < 0.12] = 0
+        idx[:H0] = self.SKY_IDX[lvl]
+
+        # ---- stars
+        tw = 0.55 + 0.45 * np.sin(self.sph + self.srate * t)
+        b = tw * (1 - np.clip(lum[self.sy, self.sx] * 1.8, 0, 1))
+        m = b > 0.22
+        self.stars_visible = int(m.sum())
+        sx, sy, bb = self.sx[m], self.sy[m], b[m]
+        idx[sy, sx] = np.where(bb > 0.6, self.I_PLUS, self.I_DOT)
+        fg[sy, sx] = np.array([0.75, 0.88, 1.0], np.float32) * bb[:, None]
+
+        # ---- shooting stars
+        if t >= self.next_shoot:
+            self.shooters.append([t, self.rng.uniform(0.1, 0.9) * C, self.rng.uniform(0, H0 * 0.35),
+                                  self.rng.uniform(18, 30), self.rng.uniform(6, 11)])
+            self.next_shoot = t + self.rng.uniform(8, 14)
+        alive = []
+        for s in self.shooters:
+            age = t - s[0]
+            if age > 1.0:
+                continue
+            alive.append(s)
+            for i in range(9):
+                a = age - i * 0.025
+                if a < 0:
+                    continue
+                x, y = int(s[1] + s[3] * a), int(s[2] + s[4] * a)
+                if 0 <= x < C and 0 <= y < H0 - 3:
+                    f = (1 - i / 9.0) * (1 - age)
+                    idx[y, x] = self.I_STAR if i == 0 else self.I_DOT
+                    fg[y, x] = np.maximum(fg[y, x], np.array([0.9, 0.95, 1.0], np.float32) * f)
+        self.shooters = alive
+
+        # ---- tree line
+        MT = self.MT
+        rows = np.arange(H0 - MT, H0)[:, None]
+        mt = rows >= (H0 - self.th)[None, :]
+        sl = slice(H0 - MT, H0)
+        tree_bg = np.array([0.008, 0.025, 0.040], np.float32) + 0.05 * light[sl]
+        tree_fg = np.array([0.03, 0.11, 0.12], np.float32) + 0.12 * light[sl]
+        bg[sl] = np.where(mt[..., None], tree_bg, bg[sl])
+        fg[sl] = np.where(mt[..., None], tree_fg, fg[sl])
+        idx[sl] = np.where(mt, self.TREE_IDX[self.tree_pick], idx[sl])
+
+        # ---- frozen lake (mirror of the sky + snow patches)
+        n = R - H0
+        k = np.arange(n)
+        d = (k + 0.5) / n
+        sr = np.clip(H0 - 1 - np.floor(k * 0.9).astype(int), 0, H0 - 1)
+        shift = np.rint(1.4 * np.sin(0.9 * k + 1.3 * t) * (0.4 + d)).astype(int)
+        ci = (np.arange(C)[None, :] + shift[:, None]) % C
+        rb = bg[sr[:, None], ci]
+        rf = fg[sr[:, None], ci]
+        fade = (0.72 - 0.5 * d)[:, None, None]
+        rip = (0.85 + 0.15 * np.sin(np.arange(C)[None, :] * 0.7 + k[:, None] * 1.9 - 2.2 * t))[..., None]
+        rb = rb * fade * rip * 1.2
+        rf = rf * fade * rip * 1.1
+
+        pz = 1.0 / (0.18 + d)
+        X = (np.arange(C)[None, :] - C / 2) * pz[:, None] * 0.22
+        V = pz[:, None] * 3.0 + self.walk
+        pat = (np.sin(X * 1.3 + 1.7 * np.sin(V * 0.9)) + np.sin(V * 1.1 + 0.8 * np.sin(X * 0.7))
+               + 0.6 * np.sin(X * 0.5 + V * 0.45))
+        s = smoothstep(0.15, 0.9, pat)[..., None].astype(np.float32)
+
+        cl = light.mean(axis=0)
+        ker = np.ones(9) / 9.0
+        cl = np.stack([np.convolve(np.pad(cl[:, c], 4, mode="wrap"), ker, mode="valid") for c in range(3)], -1)
+        snow_fg = np.clip((SNOW * 0.30 + cl[None] * 1.1) * (0.35 + 0.5 * d)[:, None, None], 0, 1)
+        snow_bg = snow_fg * 0.45
+        bgL = rb * (1 - 0.75 * s) + s * snow_bg + (1 - s) * ICE_DARK
+        fgL = (rf * (1 - 0.85 * s) + s * snow_fg) * 0.75
+
+        sp = (self.rnd2[H0:] > 0.988) * (0.5 + 0.5 * np.sin(6 * t + self.ph[H0:] * 3))
+        fgL = np.clip(fgL + sp[..., None] * np.array([0.6, 0.8, 1.0], np.float32), 0, 1)
+
+        bg[H0:] = bgL
+        fg[H0:] = fgL
+        lumL = fgL.max(-1)
+        nl = len(RAMP_LAKE)
+        lv = np.clip(np.rint(lumL * (nl - 1) * 1.2 + (jit[H0:] - 0.5) * 1.2), 0, nl - 1).astype(int)
+        lv[lumL < 0.06] = 0
+        li = self.LAKE_IDX[lv]
+        li = np.where(sp > 0.5, self.I_PLUS, li)
+        idx[H0:] = li
+
+        self.letters = int((idx != self.I_SPACE).sum())
+        return bg, fg, idx
+
+    # ------------------------------------------------------------------
+    def draw(self, surface, t, hud_font):
+        pg = self.pg
+        C, R, G = self.C, self.R, self.G
+        bg, fg, idx = self.scene(t)
+
+        small = pg.Surface((C, R), 0, 32)
+        pg.surfarray.blit_array(small, (np.clip(bg, 0, 1) * 255).astype(np.uint8).transpose(1, 0, 2))
+        surface.blit(pg.transform.smoothscale(small, (self.W, self.H)), (0, 0))
+
+        m = G.masks[idx]                                  # (R, C, ch, cw)
+        out = m[..., None] * fg[:, :, None, None, :]      # (R, C, ch, cw, 3)
+        arr = (np.clip(out, 0, 1) * 255).astype(np.uint8)
+        arr = arr.transpose(1, 3, 0, 2, 4).reshape(C * G.cw, R * G.ch, 3)
+        layer = pg.Surface((self.W, self.H), 0, 32)
+        pg.surfarray.blit_array(layer, arr)
+        surface.blit(layer, (0, 0), special_flags=pg.BLEND_ADD)
+
+        # HUD
+        col = (150, 175, 210)
+        s1 = hud_font.render(f"t {t:05.2f}s", True, col)
+        surface.blit(s1, (self.W - s1.get_width() - 8, 6))
+        lines = [f"aurora {int(round(self.gain * 100))}%   kp {self.kp}   stars {self.stars_visible}",
+                 f"letters {self.letters:,}   walked {self.walk / 3.0:.1f} m"]
+        y = self.H - 8 - hud_font.get_linesize() * len(lines)
+        for ln in lines:
+            surface.blit(hud_font.render(ln, True, col), (8, y))
+            y += hud_font.get_linesize()
+
+
+# ----------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser(description="ASCII aurora")
+    ap.add_argument("--cols", type=int, default=64)
+    ap.add_argument("--rows", type=int, default=48)
+    ap.add_argument("--font", type=int, default=14, help="font size in px")
+    ap.add_argument("--fps", type=int, default=30)
+    ap.add_argument("--shot", metavar="PNG", help="render a single frame to PNG and exit")
+    ap.add_argument("--at", type=float, default=5.0, help="time (s) for --shot")
+    ap.add_argument("--record", metavar="DIR", help="write PNG frames to DIR")
+    ap.add_argument("--seconds", type=float, default=24.0, help="length for --record")
+    args = ap.parse_args()
+
+    headless = bool(args.shot or args.record)
+    if headless:
+        os.environ["SDL_VIDEODRIVER"] = "dummy"
+    import pygame
+    pygame.init()
+    pygame.font.init()
+
+    app = Aurora(pygame, args.cols, args.rows, args.font)
+    hud_font = pygame.font.SysFont("dejavusansmono,menlo,consolas,couriernew,monospace", max(10, args.font - 3))
+
+    if headless:
+        surf = pygame.Surface((app.W, app.H), 0, 32)
+        if args.shot:
+            app.walk = 9.0
+            # warm up so shooting stars / state exist, then draw the requested time
+            app.draw(surf, args.at, hud_font)
+            pygame.image.save(surf, args.shot)
+            print("saved", args.shot, f"({app.W}x{app.H})")
+        else:
+            os.makedirs(args.record, exist_ok=True)
+            n = int(args.seconds * args.fps)
+            for i in range(n):
+                app.draw(surf, i / args.fps, hud_font)
+                pygame.image.save(surf, os.path.join(args.record, f"f_{i:05d}.png"))
+            print(f"wrote {n} frames to {args.record}  "
+                  f"(ffmpeg -framerate {args.fps} -i {args.record}/f_%05d.png -pix_fmt yuv420p aurora.mp4)")
+        pygame.quit()
+        return
+
+    # fit window to the screen
+    info = pygame.display.Info()
+    scale = min(1.0, (info.current_h * 0.90) / app.H, (info.current_w * 0.95) / app.W)
+    win = (int(app.W * scale), int(app.H * scale))
+    screen = pygame.display.set_mode(win)
+    pygame.display.set_caption("ASCII Aurora")
+    canvas = pygame.Surface((app.W, app.H), 0, 32)
+    clock = pygame.time.Clock()
+
+    t = 0.0
+    paused = False
+    running = True
+    shot_n = 0
+    while running:
+        dt = clock.tick(args.fps) / 1000.0
+        for e in pygame.event.get():
+            if e.type == pygame.QUIT:
+                running = False
+            elif e.type == pygame.KEYDOWN:
+                if e.key in (pygame.K_ESCAPE, pygame.K_q):
+                    running = False
+                elif e.key == pygame.K_SPACE:
+                    paused = not paused
+                elif e.key == pygame.K_UP:
+                    app.gain = min(1.5, app.gain + 0.1)
+                elif e.key == pygame.K_DOWN:
+                    app.gain = max(0.0, app.gain - 0.1)
+                elif e.key == pygame.K_RIGHT:
+                    app.kp = min(9, app.kp + 1)
+                elif e.key == pygame.K_LEFT:
+                    app.kp = max(1, app.kp - 1)
+                elif e.key == pygame.K_s:
+                    name = f"aurora_{shot_n:03d}.png"
+                    pygame.image.save(canvas, name)
+                    shot_n += 1
+                    print("saved", name)
+        if not paused:
+            t += dt
+            if pygame.key.get_pressed()[pygame.K_w]:
+                app.walk += dt * 3.0
+
+        app.draw(canvas, t, hud_font)
+        if scale != 1.0:
+            screen.blit(pygame.transform.smoothscale(canvas, win), (0, 0))
+        else:
+            screen.blit(canvas, (0, 0))
+        pygame.display.flip()
+    pygame.quit()
+
+
+if __name__ == "__main__":
+    main()
